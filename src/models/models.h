@@ -186,9 +186,12 @@ struct llama_model_dory2 : public llama_model_base {
     uint32_t n_input = 0, n_recurrent = 0, n_output = 0, n_loops = 0;
     uint32_t n_cond = 0, max_loops = 0, adapter_rank = 0;
     bool input_mixing = false;
+    bool hybrid_kv = false;
+    uint32_t hybrid_local_window = 512;
     std::string pattern;
     std::vector<uint32_t> physical;
     std::vector<uint32_t> cache_layer;
+    std::vector<int32_t> loop_idx;
     std::vector<conditioning> cond;
     linear cond_up, cond_down, entry_gamma, entry_beta, exit_gate, input_mix, state_update;
     ggml_tensor * entry_norm = nullptr;
@@ -197,18 +200,47 @@ struct llama_model_dory2 : public llama_model_base {
     uint32_t graph_nodes_per_tensor() const override { return 64; }
     uint32_t n_layer_physical() const override { return pattern.size(); }
     int layer_to_physical(int il) const override { return physical.at(il); }
+    bool needs_unified_kv() const override { return hybrid_kv; }
+    bool needs_flash_attn() const override { return hybrid_kv; }
+
+    bool is_hybrid_recurrent_attn(int il) const {
+        if (!hybrid_kv || n_loops <= 1) {
+            return false;
+        }
+        const uint32_t p = physical.at(il);
+        return pattern[p] == '*' && p >= n_input && p < n_input + n_recurrent;
+    }
+
+    uint32_t hybrid_ring_per_seq(uint32_t kv_size, uint32_t n_ubatch) const {
+        const uint64_t raw = uint64_t(hybrid_local_window) + uint64_t(n_ubatch);
+        const uint32_t capped = (uint32_t) std::min<uint64_t>(kv_size, raw);
+        return std::max<uint32_t>(1, capped);
+    }
+
+    uint32_t hybrid_extra_rows(uint32_t kv_size, uint32_t n_ubatch, uint32_t n_seq_max) const {
+        if (!hybrid_kv || n_loops <= 1) {
+            return 0;
+        }
+        const uint64_t total = uint64_t(n_loops - 1) * n_seq_max * hybrid_ring_per_seq(kv_size, n_ubatch);
+        return (uint32_t) GGML_PAD(total, 64);
+    }
 
     void load_arch_hparams(llama_model_loader & ml) override;
     void load_arch_tensors(llama_model_loader & ml) override;
     std::unique_ptr<llm_graph_context> build_arch_graph(const llm_graph_params & params) const override;
 
+    struct hybrid_kv_input;
+
     struct graph : public llm_build_delta_net_base {
         const llama_model_dory2 & model;
+        hybrid_kv_input * inp_hybrid = nullptr;
 
         graph(const llama_model_dory2 & model, const llm_graph_params & params);
         ggml_tensor * build_linear(const linear & layer, ggml_tensor * cur);
         ggml_tensor * build_condition(float progress, float budget);
         ggml_tensor * build_layer(llm_graph_input_mem_hybrid * inp, ggml_tensor * cur, ggml_tensor * condition, int il);
+        ggml_tensor * build_hybrid_attn(llm_graph_input_attn_kv * inp_attn, ggml_tensor * wo,
+                ggml_tensor * q_cur, ggml_tensor * k_cur, ggml_tensor * v_cur, float kq_scale, int cache_il, uint32_t k_loop);
         ggml_tensor * build_gdp(llm_graph_input_rs * inp, ggml_tensor * cur, int il);
     };
 };

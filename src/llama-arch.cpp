@@ -297,6 +297,7 @@ static const std::map<llm_kv, const char *> LLM_KV_NAMES = {
     { LLM_KV_OUTPUT_LAYER_COUNT,                "%s.output_layer_count"                },
     { LLM_KV_LAYER_PATTERN,                     "%s.layer_pattern"                     },
     { LLM_KV_RECURRENT_KV_CACHE_MODE,           "%s.recurrent_kv_cache_mode"           },
+    { LLM_KV_RECURRENT_KV_LOCAL_WINDOW,         "%s.recurrent_kv_local_window"         },
     { LLM_KV_LOOP_CONDITIONING_HIDDEN_SIZE,     "%s.loop_conditioning.hidden_size"     },
     { LLM_KV_LOOP_CONDITIONING_MAX_LOOPS,       "%s.loop_conditioning.max_loops"       },
     { LLM_KV_LOOP_ADAPTER_RANK,                 "%s.loop_adapter_rank"                 },

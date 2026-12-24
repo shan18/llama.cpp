@@ -111,6 +111,9 @@ struct llama_memory_i {
 
     using layer_share_cb = std::function<int32_t(int32_t il)>;
 
+    // optional extra KV rows appended after [0, kv_size) for a layer (e.g. Dory 2.0 hybrid local ring buffer)
+    using layer_extra_rows_cb = std::function<uint32_t(int32_t il)>;
+
     virtual ~llama_memory_i() = default;
 
     // split the input batch into a set of ubatches and verify that they can fit into the cache
