@@ -1,8 +1,61 @@
 #include "models.h"
+#include "llama-kv-cache.h"
+#include "llama-memory-hybrid.h"
 #include "llama-memory-recurrent.h"
 
 #include <limits>
 #include <stdexcept>
+
+struct llama_model_dory2::hybrid_kv_input : public llm_graph_input_i {
+    hybrid_kv_input(
+            const llama_kv_cache_context * mctx,
+            const llm_attn_mask          * base_mask,
+            const llama_cparams          & cparams,
+            uint32_t                       n_loops,
+            uint32_t                       local_window,
+            uint32_t                       ring_per_seq) :
+        mctx(mctx),
+        base_mask(base_mask),
+        cparams(cparams),
+        n_loops(n_loops),
+        local_window(local_window),
+        ring_per_seq(ring_per_seq) {}
+
+    void set_input(const llama_ubatch * ubatch) override {
+        for (uint32_t k = 0; k + 1 < n_loops; ++k) {
+            mctx->set_input_dory2_hybrid(
+                    k_idxs[k], v_idxs[k], kv_rows[k],
+                    k, local_window, ring_per_seq,
+                    *base_mask, ubatch, k == 0);
+        }
+    }
+
+    bool can_reuse(const llm_graph_params & params) override {
+        const auto * hctx = static_cast<const llama_memory_hybrid_context *>(params.mctx);
+        this->mctx = hctx->get_attn();
+
+        if (k_idxs.empty() || k_idxs[0]->ne[0] != params.ubatch.n_tokens) {
+            return false;
+        }
+
+        const uint32_t n_kv_rows = cparams.fused_kv_rows && cparams.kv_unified ? mctx->get_n_kv_rows() : 0;
+        const uint32_t n_slices  = n_kv_rows > 0 ? llama_kv_cache::get_n_kv_slices(params.ubatch) : 1;
+        const uint32_t n_cols    = n_kv_rows > 0 ? n_kv_rows : mctx->get_n_kv();
+
+        return kv_rows[0]->ne[0] == (int64_t) n_cols && kv_rows[0]->ne[1] == (int64_t) n_slices;
+    }
+
+    std::vector<ggml_tensor *> k_idxs;
+    std::vector<ggml_tensor *> v_idxs;
+    std::vector<ggml_tensor *> kv_rows;
+
+    const llama_kv_cache_context * mctx;
+    const llm_attn_mask          * base_mask;
+    const llama_cparams            cparams;
+    const uint32_t                 n_loops;
+    const uint32_t                 local_window;
+    const uint32_t                 ring_per_seq;
+};
 
 void llama_model_dory2::load_arch_hparams(llama_model_loader & ml) {
     ml.get_key(LLM_KV_INPUT_LAYER_COUNT, n_input);
@@ -23,9 +76,15 @@ void llama_model_dory2::load_arch_hparams(llama_model_loader & ml) {
     ml.get_key(LLM_KV_SSM_HOUSEHOLDER_COUNT, hparams.ssm_n_householder);
     std::string cache_mode;
     ml.get_key(LLM_KV_RECURRENT_KV_CACHE_MODE, cache_mode);
-    if (cache_mode != "per_loop" && cache_mode != "last_loop") {
-        throw std::runtime_error("Dory 2.0 recurrent_kv_cache_mode must be per_loop or last_loop");
+    if (cache_mode != "per_loop" && cache_mode != "last_loop" && cache_mode != "hybrid") {
+        throw std::runtime_error("Dory 2.0 recurrent_kv_cache_mode must be per_loop, last_loop, or hybrid");
     }
+    hybrid_local_window = 512;
+    ml.get_key(LLM_KV_RECURRENT_KV_LOCAL_WINDOW, hybrid_local_window, false);
+    if (cache_mode == "hybrid" && hybrid_local_window == 0) {
+        throw std::runtime_error("Dory 2.0 recurrent_kv_local_window must be >= 1");
+    }
+    hybrid_kv = (cache_mode == "hybrid" && n_loops > 1);
 
     const uint64_t n_physical = uint64_t(n_input) + n_recurrent + n_output;
     const uint64_t n_virtual = uint64_t(n_input) + uint64_t(n_recurrent)*n_loops + n_output;
@@ -57,22 +116,26 @@ void llama_model_dory2::load_arch_hparams(llama_model_loader & ml) {
 
     for (uint32_t i = 0; i < n_input; ++i) {
         physical.push_back(i);
+        loop_idx.push_back(-1);
     }
     for (uint32_t k = 0; k < n_loops; ++k) {
         for (uint32_t i = 0; i < n_recurrent; ++i) {
             physical.push_back(n_input + i);
+            loop_idx.push_back((int32_t) k);
         }
     }
     for (uint32_t i = 0; i < n_output; ++i) {
         physical.push_back(n_input + n_recurrent + i);
+        loop_idx.push_back(-1);
     }
     hparams.n_layer_all = n_virtual;
+    const bool share_attn_kv = (cache_mode == "last_loop" || cache_mode == "hybrid");
     for (uint32_t il = 0; il < n_virtual; ++il) {
         const uint32_t p = physical[il];
         const char kind = pattern[p];
         const bool recurrent_attn = kind == '*' && p >= n_input && p < n_input + n_recurrent;
         // Only attention KV is shared across loops; GDP and convolution states remain per-loop.
-        cache_layer.push_back(recurrent_attn && cache_mode == "last_loop" ? p : il);
+        cache_layer.push_back(recurrent_attn && share_attn_kv ? p : il);
         hparams.n_head_arr[il] = nh;
         hparams.n_head_kv_arr[il] = kind == '*' ? nk : 0;
         hparams.n_ff_arr[il] = kind == '-' ? nf : 0;
@@ -181,6 +244,34 @@ llama_model_dory2::graph::graph(const llama_model_dory2 & model, const llm_graph
     auto * cur = build_inp_embd(model.tok_embd);
     auto * out_ids = build_inp_out_ids();
     auto * inp = build_inp_mem_hybrid();
+    if (model.hybrid_kv) {
+        if (!cparams.flash_attn) {
+            throw std::runtime_error("Dory 2.0 hybrid KV cache requires flash attention (--flash-attn on)");
+        }
+        auto * inp_attn = inp->get_attn();
+        const auto * mctx_attn = inp_attn->mctx;
+        const uint32_t ring_per_seq = model.hybrid_ring_per_seq(mctx_attn->get_size(), cparams.n_ubatch);
+        auto h = std::make_unique<hybrid_kv_input>(
+                mctx_attn, &inp_attn->self_attn_mask, cparams,
+                model.n_loops, model.hybrid_local_window, ring_per_seq);
+        const int64_t n_cols   = inp_attn->self_attn_mask.raw->ne[0];
+        const int64_t n_slices = inp_attn->self_attn_mask.raw->ne[3];
+        for (uint32_t k = 0; k + 1 < model.n_loops; ++k) {
+            auto * ki = ggml_new_tensor_1d(ctx0, GGML_TYPE_I64, n_tokens);
+            auto * vi = ggml_new_tensor_1d(ctx0, GGML_TYPE_I64, n_tokens);
+            auto * kr = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, n_cols, n_slices);
+            ggml_set_input(ki);
+            ggml_set_input(vi);
+            ggml_set_input(kr);
+            ggml_format_name(ki, "dory2_hybrid_k_idxs_l%u", k);
+            ggml_format_name(vi, "dory2_hybrid_v_idxs_l%u", k);
+            ggml_format_name(kr, "dory2_hybrid_kv_rows_l%u", k);
+            h->k_idxs.push_back(ki);
+            h->v_idxs.push_back(vi);
+            h->kv_rows.push_back(kr);
+        }
+        inp_hybrid = static_cast<hybrid_kv_input *>(res->add_input(std::move(h)));
+    }
     const float budget = float(std::min(model.n_loops, model.max_loops))/model.max_loops;
     std::vector<ggml_tensor *> conditions;
     for (uint32_t k = 0; k < model.n_loops; ++k) {
@@ -249,7 +340,14 @@ ggml_tensor * llama_model_dory2::graph::build_layer(llm_graph_input_mem_hybrid *
             break;
         case '*': {
             auto [q, k, v] = build_qkv(l, cur, hparams.n_embd_head_k(), hparams.n_head(il), hparams.n_head_kv(il), il);
-            cur = build_attn(inp->get_attn(), l.wo, nullptr, q, k, v, nullptr, nullptr, nullptr, 1.0f/sqrtf(hparams.n_embd_head_k()), model.cache_layer[il]);
+            const float kq_scale = 1.0f/sqrtf(hparams.n_embd_head_k());
+            const int32_t cache_il = model.cache_layer[il];
+            const int32_t k_loop = model.loop_idx[il];
+            if (inp_hybrid && k_loop >= 0 && (uint32_t) k_loop + 1 < model.n_loops) {
+                cur = build_hybrid_attn(inp->get_attn(), l.wo, q, k, v, kq_scale, cache_il, (uint32_t) k_loop);
+            } else {
+                cur = build_attn(inp->get_attn(), l.wo, nullptr, q, k, v, nullptr, nullptr, nullptr, kq_scale, cache_il);
+            }
         } break;
         case 'M':
             cur = build_gdp(inp->get_recr(), cur, il);
@@ -260,6 +358,59 @@ ggml_tensor * llama_model_dory2::graph::build_layer(llm_graph_input_mem_hybrid *
     }
     cur = ggml_add(ctx0, residual, cur);
     cb(cur, "l_out", il);
+    return cur;
+}
+
+ggml_tensor * llama_model_dory2::graph::build_hybrid_attn(
+        llm_graph_input_attn_kv * inp_attn,
+        ggml_tensor * wo,
+        ggml_tensor * q_cur,
+        ggml_tensor * k_cur,
+        ggml_tensor * v_cur,
+              float   kq_scale,
+                int   cache_il,
+           uint32_t   k_loop) {
+    if (inp_attn->self_k_rot[cache_il]) {
+        q_cur = llama_mul_mat_hadamard(ctx0, q_cur, inp_attn->self_k_rot[cache_il]);
+        k_cur = llama_mul_mat_hadamard(ctx0, k_cur, inp_attn->self_k_rot[cache_il]);
+    }
+    if (inp_attn->self_v_rot[cache_il]) {
+        v_cur = llama_mul_mat_hadamard(ctx0, v_cur, inp_attn->self_v_rot[cache_il]);
+    }
+
+    const auto * mctx_cur = inp_attn->mctx;
+    if (ggml_tensor * scale = mctx_cur->get_k_scale(cache_il)) {
+        k_cur = ggml_div(ctx0, k_cur, scale);
+    }
+    if (ggml_tensor * scale = mctx_cur->get_v_scale(cache_il)) {
+        v_cur = ggml_div(ctx0, v_cur, scale);
+    }
+
+    ggml_build_forward_expand(gf, q_cur);
+    ggml_build_forward_expand(gf, v_cur);
+    ggml_build_forward_expand(gf, k_cur);
+
+    ggml_build_forward_expand(gf, mctx_cur->cpy_k(ctx0, k_cur, inp_hybrid->k_idxs[k_loop], cache_il));
+    ggml_build_forward_expand(gf, mctx_cur->cpy_v(ctx0, v_cur, inp_hybrid->v_idxs[k_loop], cache_il));
+
+    ggml_tensor * k_all = mctx_cur->get_k_full(ctx0, cache_il);
+    ggml_tensor * v_all = mctx_cur->get_v_full(ctx0, cache_il);
+
+    ggml_tensor * cur = build_attn_mha(
+            q_cur, k_all, v_all,
+            inp_attn->self_attn_mask.raw, inp_hybrid->kv_rows[k_loop],
+            nullptr, nullptr, nullptr, nullptr, 0, kq_scale, cache_il,
+            mctx_cur->get_k_scale(cache_il), mctx_cur->get_v_scale(cache_il));
+    cb(cur, "kqv_out", cache_il);
+
+    if (inp_attn->self_v_rot[cache_il]) {
+        cur = llama_mul_mat_hadamard(ctx0, cur, inp_attn->self_v_rot[cache_il]);
+    }
+
+    if (wo) {
+        cur = build_lora_mm(wo, cur);
+    }
+
     return cur;
 }
 
