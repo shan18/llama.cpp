@@ -1041,6 +1041,8 @@ struct llama_model {
     uint32_t n_gpu_layers() const;
     virtual uint32_t n_layer_physical() const { return hparams.n_layer_all; }
     virtual int layer_to_physical(int il) const { return il; }
+    virtual uint32_t dory2_num_loops() const { return 0; }
+    virtual void dory2_draft_skip_range(int32_t & lo, int32_t & hi) const { lo = hi = -1; }
     llama_split_mode split_mode() const;
     llama_load_mode  load_mode()  const;
     bool no_alloc() const;
@@ -1102,6 +1104,9 @@ struct llama_model {
 
     // optional, runs after the scale pass
     virtual void post_arch_tensors(llama_model_loader &) {}
+
+    // optional, runs after all tensor data is loaded into backend buffers (skipped when no_alloc)
+    virtual void post_load_tensors() {}
 
 protected:
     llama_model_params params;

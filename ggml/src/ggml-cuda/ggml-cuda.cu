@@ -1022,6 +1022,18 @@ ggml_backend_cuda_context::~ggml_backend_cuda_context() {
     if (copy_event != nullptr) {
         CUDA_CHECK(cudaEventDestroy(copy_event));
     }
+    if (!sparse_bf16_cache.empty() || sparse_act_idx || sparse_act_val || sparse_act_cnt) {
+        ggml_cuda_set_device(device);
+        for (auto & [_, entry] : sparse_bf16_cache) {
+            if (entry.data_T != nullptr) {
+                CUDA_CHECK(cudaFree(entry.data_T));
+            }
+        }
+        sparse_bf16_cache.clear();
+        if (sparse_act_idx != nullptr) { CUDA_CHECK(cudaFree(sparse_act_idx)); sparse_act_idx = nullptr; }
+        if (sparse_act_val != nullptr) { CUDA_CHECK(cudaFree(sparse_act_val)); sparse_act_val = nullptr; }
+        if (sparse_act_cnt != nullptr) { CUDA_CHECK(cudaFree(sparse_act_cnt)); sparse_act_cnt = nullptr; }
+    }
     for (int i = 0; i < GGML_CUDA_MAX_DEVICES; ++i) {
         for (int j = 0; j < GGML_CUDA_MAX_STREAMS; ++j) {
             if (streams[i][j] != nullptr) {

@@ -1511,6 +1511,20 @@ ggml_tensor * llama_memory_recurrent_context::get_spgb_l(int32_t il) const {
     return mem->spgb_l[il];
 }
 
+ggml_tensor * llama_memory_recurrent_context::get_vsnap_r(int32_t il) const {
+    if (il < 0 || (size_t) il >= mem->vsnap_r.size()) {
+        return nullptr;
+    }
+    return mem->vsnap_r[il];
+}
+
+ggml_tensor * llama_memory_recurrent_context::get_vsnap_s(int32_t il) const {
+    if (il < 0 || (size_t) il >= mem->vsnap_s.size()) {
+        return nullptr;
+    }
+    return mem->vsnap_s[il];
+}
+
 bool llama_memory_recurrent_context::get_rs_replay() const {
     return mem->rs_replay;
 }
@@ -1542,4 +1556,224 @@ int32_t llama_memory_recurrent_context::s_copy(int i) const {
         }
     }
     return (int32_t)(idx * mem->size) + src0;
+}
+
+bool llama_memory_recurrent::save_seq_gpu(llama_seq_id seq_id, int32_t skip_lo, int32_t skip_hi) {
+    if (seq_id < 0 || seq_id >= 2 || (uint32_t) seq_id >= size) {
+        return false;
+    }
+    const int32_t tail = cells[seq_id].tail;
+    if (tail < 0) {
+        return false;
+    }
+    gpu_snapshot & snap = snaps[seq_id];
+
+    if (snap.r_buf.empty() && snap.s_buf.empty()) {
+        snap.r_buf.assign(r_l.size(), nullptr);
+        snap.s_buf.assign(s_l.size(), nullptr);
+        std::map<ggml_backend_buffer_type_t, ggml_context_ptr> ctx_by_buft;
+        auto get_ctx = [&](ggml_backend_buffer_type_t buft) -> ggml_context * {
+            auto it = ctx_by_buft.find(buft);
+            if (it == ctx_by_buft.end()) {
+                ggml_init_params p = {
+                    /*.mem_size   =*/ (r_l.size() + s_l.size()) * ggml_tensor_overhead(),
+                    /*.mem_buffer =*/ nullptr,
+                    /*.no_alloc   =*/ true,
+                };
+                ggml_context_ptr c { ggml_init(p) };
+                if (!c) { return nullptr; }
+                it = ctx_by_buft.emplace(buft, std::move(c)).first;
+            }
+            return it->second.get();
+        };
+        for (size_t i = 0; i < r_l.size(); ++i) {
+            if (r_l[i] && r_l[i]->buffer) {
+                ggml_context * c = get_ctx(ggml_backend_buffer_get_type(r_l[i]->buffer));
+                snap.r_buf[i] = ggml_new_tensor_1d(c, r_l[i]->type, r_l[i]->ne[0]);
+            }
+            if (s_l[i] && s_l[i]->buffer) {
+                ggml_context * c = get_ctx(ggml_backend_buffer_get_type(s_l[i]->buffer));
+                snap.s_buf[i] = ggml_new_tensor_1d(c, s_l[i]->type, s_l[i]->ne[0]);
+            }
+        }
+        for (auto & [buft, c] : ctx_by_buft) {
+            if (ggml_get_first_tensor(c.get()) != nullptr) {
+                snap.bufs.emplace(std::move(c), buft, "rs_snap");
+            }
+        }
+    }
+
+    ggml_init_params vp = {
+        /*.mem_size   =*/ (r_l.size() + s_l.size()) * ggml_tensor_overhead(),
+        /*.mem_buffer =*/ nullptr,
+        /*.no_alloc   =*/ true,
+    };
+    ggml_context_ptr view_ctx { ggml_init(vp) };
+    std::vector<const ggml_tensor *> srcs;
+    std::vector<ggml_tensor *> dsts;
+    srcs.reserve(r_l.size() + s_l.size());
+    dsts.reserve(r_l.size() + s_l.size());
+    for (size_t i = 0; i < r_l.size(); ++i) {
+        if (skip_lo >= 0 && (int32_t) i >= skip_lo && (int32_t) i < skip_hi) {
+            continue;
+        }
+        if (snap.r_buf[i]) {
+            ggml_tensor * v = ggml_view_1d(view_ctx.get(), r_l[i], r_l[i]->ne[0], (size_t) tail * r_l[i]->nb[1]);
+            srcs.push_back(v);
+            dsts.push_back(snap.r_buf[i]);
+        }
+        if (snap.s_buf[i]) {
+            ggml_tensor * v = ggml_view_1d(view_ctx.get(), s_l[i], s_l[i]->ne[0], (size_t) tail * s_l[i]->nb[1]);
+            srcs.push_back(v);
+            dsts.push_back(snap.s_buf[i]);
+        }
+    }
+    if (!srcs.empty()) {
+        ggml_backend_tensor_copy_n(srcs.data(), dsts.data(), srcs.size());
+    }
+
+    snap.valid = true;
+    snap.seq_id = seq_id;
+    snap.tail = tail;
+    snap.cell = cells[tail];
+    return true;
+}
+
+bool llama_memory_recurrent::restore_seq_gpu(llama_seq_id seq_id, int32_t skip_lo, int32_t skip_hi) {
+    if (seq_id < 0 || seq_id >= 2) {
+        return false;
+    }
+    gpu_snapshot & snap = snaps[seq_id];
+    if (!snap.valid || snap.seq_id != seq_id || snap.tail < 0) {
+        return false;
+    }
+    const int32_t tail = snap.tail;
+
+    ggml_init_params vp = {
+        /*.mem_size   =*/ (r_l.size() + s_l.size()) * ggml_tensor_overhead(),
+        /*.mem_buffer =*/ nullptr,
+        /*.no_alloc   =*/ true,
+    };
+    ggml_context_ptr view_ctx { ggml_init(vp) };
+    std::vector<const ggml_tensor *> srcs;
+    std::vector<ggml_tensor *> dsts;
+    srcs.reserve(r_l.size() + s_l.size());
+    dsts.reserve(r_l.size() + s_l.size());
+    for (size_t i = 0; i < r_l.size(); ++i) {
+        if (skip_lo >= 0 && (int32_t) i >= skip_lo && (int32_t) i < skip_hi) {
+            continue;
+        }
+        if (snap.r_buf[i]) {
+            ggml_tensor * v = ggml_view_1d(view_ctx.get(), r_l[i], r_l[i]->ne[0], (size_t) tail * r_l[i]->nb[1]);
+            srcs.push_back(snap.r_buf[i]);
+            dsts.push_back(v);
+        }
+        if (snap.s_buf[i]) {
+            ggml_tensor * v = ggml_view_1d(view_ctx.get(), s_l[i], s_l[i]->ne[0], (size_t) tail * s_l[i]->nb[1]);
+            srcs.push_back(snap.s_buf[i]);
+            dsts.push_back(v);
+        }
+    }
+    if (!srcs.empty()) {
+        ggml_backend_tensor_copy_n(srcs.data(), dsts.data(), srcs.size());
+    }
+
+    const int32_t cur_tail = cells[seq_id].tail;
+    if (cur_tail >= 0 && cur_tail != tail) {
+        cells[cur_tail].seq_id.erase(seq_id);
+        if (cells[cur_tail].seq_id.empty()) {
+            cells[cur_tail].pos = -1;
+            cells[cur_tail].src = -1;
+            if (used > 0) used--;
+        }
+    }
+    cells[tail] = snap.cell;
+    cells[seq_id].tail = tail;
+    if (seq_id >= 0 && (size_t) seq_id < rs_idx.size()) {
+        rs_idx[seq_id] = 0;
+    }
+    return true;
+}
+
+bool llama_memory_recurrent::ensure_vsnap() {
+    if (!vsnap_r.empty() || !vsnap_s.empty()) {
+        return true;
+    }
+    vsnap_r.assign(r_l.size(), nullptr);
+    vsnap_s.assign(s_l.size(), nullptr);
+    std::map<ggml_backend_buffer_type_t, ggml_context_ptr> ctx_by_buft;
+    auto get_ctx = [&](ggml_backend_buffer_type_t buft) -> ggml_context * {
+        auto it = ctx_by_buft.find(buft);
+        if (it == ctx_by_buft.end()) {
+            ggml_init_params p = {
+                /*.mem_size   =*/ (r_l.size() + s_l.size()) * ggml_tensor_overhead(),
+                /*.mem_buffer =*/ nullptr,
+                /*.no_alloc   =*/ true,
+            };
+            ggml_context_ptr c { ggml_init(p) };
+            if (!c) { return nullptr; }
+            it = ctx_by_buft.emplace(buft, std::move(c)).first;
+        }
+        return it->second.get();
+    };
+    for (size_t i = 0; i < r_l.size(); ++i) {
+        if (r_l[i] && r_l[i]->buffer) {
+            ggml_context * c = get_ctx(ggml_backend_buffer_get_type(r_l[i]->buffer));
+            vsnap_r[i] = ggml_new_tensor_2d(c, r_l[i]->type, r_l[i]->ne[0], MAX_VSNAP);
+        }
+        if (s_l[i] && s_l[i]->buffer) {
+            ggml_context * c = get_ctx(ggml_backend_buffer_get_type(s_l[i]->buffer));
+            vsnap_s[i] = ggml_new_tensor_2d(c, s_l[i]->type, s_l[i]->ne[0], MAX_VSNAP);
+        }
+    }
+    for (auto & [buft, c] : ctx_by_buft) {
+        if (ggml_get_first_tensor(c.get()) != nullptr) {
+            vsnap_bufs.emplace(std::move(c), buft, "rs_vsnap");
+        }
+    }
+    return true;
+}
+
+llama_pos llama_memory_recurrent::commit_verify_gpu(llama_seq_id seq_id, int32_t n_keep, int32_t n_verify) {
+    if (seq_id < 0 || (uint32_t) seq_id >= size || n_keep < 1 || n_keep > n_verify || n_verify > MAX_VSNAP) {
+        return -1;
+    }
+    const int32_t tail = cells[seq_id].tail;
+    if (tail < 0) {
+        return -1;
+    }
+    if (n_keep == n_verify) {
+        return cells[tail].pos;
+    }
+    if (vsnap_r.size() != r_l.size() || vsnap_s.size() != s_l.size()) {
+        return -1;
+    }
+    const int32_t slot = n_keep - 1;
+    ggml_init_params vp = {
+        /*.mem_size   =*/ (r_l.size() + s_l.size()) * 2 * ggml_tensor_overhead(),
+        /*.mem_buffer =*/ nullptr,
+        /*.no_alloc   =*/ true,
+    };
+    ggml_context_ptr view_ctx { ggml_init(vp) };
+    std::vector<const ggml_tensor *> srcs;
+    std::vector<ggml_tensor *> dsts;
+    srcs.reserve(r_l.size() + s_l.size());
+    dsts.reserve(r_l.size() + s_l.size());
+    for (size_t i = 0; i < r_l.size(); ++i) {
+        if (vsnap_r[i] && r_l[i]) {
+            srcs.push_back(ggml_view_1d(view_ctx.get(), vsnap_r[i], r_l[i]->ne[0], (size_t) slot * vsnap_r[i]->nb[1]));
+            dsts.push_back(ggml_view_1d(view_ctx.get(), r_l[i], r_l[i]->ne[0], (size_t) tail * r_l[i]->nb[1]));
+        }
+        if (vsnap_s[i] && s_l[i]) {
+            srcs.push_back(ggml_view_1d(view_ctx.get(), vsnap_s[i], s_l[i]->ne[0], (size_t) slot * vsnap_s[i]->nb[1]));
+            dsts.push_back(ggml_view_1d(view_ctx.get(), s_l[i], s_l[i]->ne[0], (size_t) tail * s_l[i]->nb[1]));
+        }
+    }
+    ggml_backend_tensor_copy_n(srcs.data(), dsts.data(), srcs.size());
+
+    cells[tail].pos -= (n_verify - n_keep);
+    if ((size_t) seq_id < rs_idx.size()) {
+        rs_idx[seq_id] = 0;
+    }
+    return cells[tail].pos;
 }

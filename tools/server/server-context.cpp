@@ -1187,9 +1187,308 @@ private:
         prompt_cache->flush_to_disk();
     }
 
-    void destroy() {
-        flush_prompt_cache();
+    // Dory2.0 single-model dual-loop speculative decoding (env: DORY2_LOOP_DRAFT=auto|2..5)
+    struct dory2_loop_draft_state {
+        bool enabled = false;
+        bool adaptive = true;
+        int  fixed_d = 3;
+        int  cur_d = 2;
+        int  d_max = 5;
+        int  synced_task_id = -1;
+        llama_token draft_pending_prev = -1;
+        common_sampler_ptr draft_smpl;
+        llama_batch batch = {};
+        bool batch_init = false;
 
+        // per-task stats
+        int drafts = 0;
+        int accepted = 0;
+        int cycles = 0;
+        int full_accepts = 0;
+        int64_t draft_us = 0;
+        int64_t verify_us = 0;
+        int64_t sync_us = 0;
+
+        void init_batch() {
+            if (!batch_init) {
+                batch = llama_batch_init(512, 0, 2);
+                batch_init = true;
+            }
+        }
+        void free_batch() {
+            if (batch_init) {
+                llama_batch_free(batch);
+                batch = {};
+                batch_init = false;
+            }
+        }
+        void reset_stats() {
+            drafts = accepted = cycles = full_accepts = 0;
+            draft_us = verify_us = sync_us = 0;
+        }
+        ~dory2_loop_draft_state() { free_batch(); }
+    } dory2_ld;
+
+    void dory2_ld_clear_seq1() {
+        if (dory2_ld.synced_task_id != -1) {
+            if (dory2_ld.cycles > 0) {
+                SRV_INF("dory2 loop_draft: task=%d acc=%d/%d (%.1f%%) full=%d/%d draft=%.0fms verify=%.0fms sync=%.0fms\n",
+                        dory2_ld.synced_task_id,
+                        dory2_ld.accepted, dory2_ld.drafts,
+                        dory2_ld.drafts ? 100.0 * dory2_ld.accepted / dory2_ld.drafts : 0.0,
+                        dory2_ld.full_accepts, dory2_ld.cycles,
+                        dory2_ld.draft_us / 1000.0, dory2_ld.verify_us / 1000.0, dory2_ld.sync_us / 1000.0);
+            }
+            if (ctx_tgt) {
+                llama_dory2_set_active_loops(ctx_tgt, 0);
+                llama_dory2_set_capture_vsnap(ctx_tgt, false);
+                llama_memory_seq_rm(llama_get_memory(ctx_tgt), 1, -1, -1);
+            }
+            dory2_ld.synced_task_id = -1;
+            dory2_ld.draft_pending_prev = -1;
+            dory2_ld.draft_smpl.reset();
+            dory2_ld.reset_stats();
+        }
+    }
+
+    int dory2_ld_decode(const llama_token * toks, int n, llama_pos pos0, llama_seq_id seq, bool all_logits) {
+        dory2_ld.init_batch();
+        llama_batch & b = dory2_ld.batch;
+        for (int i = 0; i < n; ++i) {
+            b.token[i] = toks[i];
+            b.pos[i] = pos0 + i;
+            b.n_seq_id[i] = 1;
+            b.seq_id[i][0] = seq;
+            b.logits[i] = all_logits ? 1 : (i == n - 1);
+        }
+        b.n_tokens = n;
+        return llama_decode(ctx_tgt, b);
+    }
+
+    bool dory2_ld_step(server_slot & slot) {
+        if (!dory2_ld.enabled || slot.state != SLOT_STATE_GENERATING || !slot.task) {
+            return false;
+        }
+        if (slot.task->type != SERVER_TASK_TYPE_COMPLETION || slot.stats.n_gen < 1 || slot.sampled == LLAMA_TOKEN_NULL) {
+            return false;
+        }
+        const auto & sp = slot.task->params.sampling;
+        if (sp.n_probs > 0 || sp.backend_sampling || !sp.grammar.empty() || !sp.logit_bias.empty() ||
+            sp.penalty_repeat != 1.0f || sp.penalty_freq != 0.0f || sp.penalty_present != 0.0f ||
+            sp.dry_multiplier != 0.0f || sp.mirostat != 0 || sp.reasoning_budget_tokens >= 0) {
+            return false;
+        }
+        const int n_tok = slot.prompt.n_tokens();
+        const int n_ctx_total = (int) llama_n_ctx(ctx_tgt);
+        if (n_tok + dory2_ld.d_max + 4 >= slot.n_ctx || n_tok * 2 + dory2_ld.d_max + 64 >= n_ctx_total) {
+            return false;
+        }
+        const int n_predict = slot.task->params.n_predict;
+        int d = dory2_ld.adaptive ? dory2_ld.cur_d : dory2_ld.fixed_d;
+        if (n_predict > 0) {
+            const int rem = n_predict - (int) slot.stats.n_gen;
+            if (rem <= 1) {
+                return false;
+            }
+            d = std::min(d, rem - 1);
+        }
+        if (d < 1) {
+            return false;
+        }
+
+        // First cycle for this task: prefill seq 1 (1-loop draft) with the prompt and init independent draft sampler
+        if (dory2_ld.synced_task_id != slot.task->id) {
+            if (n_tok > 2048 && n_predict > 0 && n_predict <= 128) {
+                return false; // avoid 1-loop seq1 prefill overhead on very long prompts with short output caps
+            }
+            dory2_ld_clear_seq1();
+            dory2_ld.synced_task_id = slot.task->id;
+            dory2_ld.draft_pending_prev = -1;
+            dory2_ld.cur_d = dory2_ld.adaptive ? 2 : dory2_ld.fixed_d;
+            dory2_ld.reset_stats();
+
+            auto dsp = sp;
+            dsp.seed = (sp.seed == LLAMA_DEFAULT_SEED ? (uint32_t) (ggml_time_us() & 0xffffffffu) : sp.seed) ^ 0xA5A5A5A5u;
+            dory2_ld.draft_smpl.reset(common_sampler_init(model_tgt, dsp));
+
+            const llama_tokens ptoks = slot.prompt.tokens.get_text_tokens();
+            const int chunk_max = std::min(512, (int) llama_n_batch(ctx_tgt));
+            llama_memory_seq_rm(llama_get_memory(ctx_tgt), 1, -1, -1);
+            llama_dory2_set_active_loops(ctx_tgt, 1);
+            for (int off = 0; off < (int) ptoks.size(); off += chunk_max) {
+                const int cn = std::min(chunk_max, (int) ptoks.size() - off);
+                if (dory2_ld_decode(ptoks.data() + off, cn, off, 1, false) != 0) {
+                    SRV_WRN("%s", "dory2 loop_draft: seq1 prefill failed, disabling for task\n");
+                    llama_dory2_set_active_loops(ctx_tgt, 0);
+                    dory2_ld_clear_seq1();
+                    return false;
+                }
+            }
+            llama_dory2_set_active_loops(ctx_tgt, 0);
+            d = dory2_ld.adaptive ? dory2_ld.cur_d : dory2_ld.fixed_d;
+            if (n_predict > 0) {
+                d = std::min(d, n_predict - (int) slot.stats.n_gen - 1);
+            }
+            if (d < 1) {
+                return false;
+            }
+        }
+
+        const bool use_greedy = (sp.temp <= 0.0f);
+        const llama_pos pos = slot.prompt.tokens.pos_next();
+        const llama_token cur = slot.sampled;
+
+        // 1. Draft d tokens on seq 1 using 1-loop execution
+        llama_tokens draft_toks(d);
+        std::vector<std::vector<llama_token_data>> draft_q;
+        if (!use_greedy) {
+            draft_q.resize(d);
+        }
+
+        const int64_t td0 = ggml_time_us();
+        llama_dory2_set_active_loops(ctx_tgt, 1);
+        if (dory2_ld.draft_pending_prev >= 0) {
+            const llama_token sync_in[2] = { dory2_ld.draft_pending_prev, cur };
+            if (dory2_ld_decode(sync_in, 2, pos - 1, 1, false) != 0) {
+                llama_dory2_set_active_loops(ctx_tgt, 0);
+                dory2_ld_clear_seq1();
+                return false;
+            }
+            dory2_ld.draft_pending_prev = -1;
+        } else {
+            if (dory2_ld_decode(&cur, 1, pos, 1, false) != 0) {
+                llama_dory2_set_active_loops(ctx_tgt, 0);
+                dory2_ld_clear_seq1();
+                return false;
+            }
+        }
+        llama_dory2_save_recr(ctx_tgt, 1);
+
+        auto sample_draft = [&](int i) -> llama_token {
+            llama_token dt = common_sampler_sample(dory2_ld.draft_smpl.get(), ctx_tgt, -1);
+            if (!use_greedy) {
+                const auto * cur_p = common_sampler_get_candidates(dory2_ld.draft_smpl.get(), true);
+                draft_q[i].assign(cur_p->data, cur_p->data + cur_p->size);
+            }
+            common_sampler_accept(dory2_ld.draft_smpl.get(), dt, true);
+            return dt;
+        };
+
+        draft_toks[0] = sample_draft(0);
+        for (int i = 1; i < d; ++i) {
+            if (dory2_ld_decode(&draft_toks[i - 1], 1, pos + i, 1, false) != 0) {
+                llama_dory2_set_active_loops(ctx_tgt, 0);
+                dory2_ld_clear_seq1();
+                return false;
+            }
+            draft_toks[i] = sample_draft(i);
+        }
+        dory2_ld.draft_us += ggml_time_us() - td0;
+        dory2_ld.drafts += d;
+
+        // 2. Verify [cur, d_0..d_{d-1}] in ONE batched full-loop pass on seq 0 with vsnap
+        llama_tokens verify_in(d + 1);
+        verify_in[0] = cur;
+        for (int i = 0; i < d; ++i) {
+            verify_in[i + 1] = draft_toks[i];
+        }
+        std::vector<int> idxs(d + 1);
+        for (int i = 0; i <= d; ++i) {
+            idxs[i] = i;
+        }
+
+        const int64_t tv0 = ggml_time_us();
+        llama_dory2_set_active_loops(ctx_tgt, 0);
+        llama_dory2_set_capture_vsnap(ctx_tgt, true);
+        const int vret = dory2_ld_decode(verify_in.data(), d + 1, pos, 0, true);
+        llama_dory2_set_capture_vsnap(ctx_tgt, false);
+        if (vret != 0) {
+            SRV_ERR("dory2 loop_draft: verify batch failed (ret=%d)\n", vret);
+            dory2_ld_clear_seq1();
+            return false;
+        }
+
+        std::vector<llama_token> accepted;
+        if (use_greedy) {
+            accepted = common_sampler_sample_and_accept_n(slot.smpl.get(), ctx_tgt, idxs, draft_toks);
+        } else {
+            accepted = common_sampler_sample_and_accept_n_rejection(slot.smpl.get(), ctx_tgt, idxs, draft_toks, draft_q);
+        }
+        dory2_ld.verify_us += ggml_time_us() - tv0;
+        dory2_ld.cycles++;
+
+        GGML_ASSERT(!accepted.empty());
+        const int n_acc = (int) accepted.size() - 1;
+        dory2_ld.accepted += n_acc;
+
+        // 3. Commit seq 0 (zero-replay vsnap!) and sync seq 1
+        if (n_acc == d) {
+            dory2_ld.full_accepts++;
+            dory2_ld.draft_pending_prev = draft_toks[d - 1];
+            if (dory2_ld.adaptive && dory2_ld.cur_d < dory2_ld.d_max) {
+                dory2_ld.cur_d++;
+            }
+        } else {
+            const int64_t ts0 = ggml_time_us();
+            if (!llama_dory2_commit_verify(ctx_tgt, 0, n_acc + 1, d + 1)) {
+                SRV_ERR("dory2 loop_draft: commit_verify failed (n_acc=%d, d=%d)\n", n_acc, d);
+                dory2_ld_clear_seq1();
+                return false;
+            }
+            llama_dory2_restore_recr(ctx_tgt, 1);
+            if (n_acc > 0) {
+                llama_dory2_set_active_loops(ctx_tgt, 1);
+                if (dory2_ld_decode(draft_toks.data(), n_acc, pos + 1, 1, false) != 0) {
+                    llama_dory2_set_active_loops(ctx_tgt, 0);
+                    dory2_ld_clear_seq1();
+                    return false;
+                }
+                llama_dory2_set_active_loops(ctx_tgt, 0);
+            }
+            dory2_ld.sync_us += ggml_time_us() - ts0;
+            dory2_ld.draft_pending_prev = -1;
+            if (dory2_ld.adaptive) {
+                dory2_ld.cur_d = std::max(1, n_acc == 0 ? 1 : (dory2_ld.cur_d > 2 ? dory2_ld.cur_d - 1 : 2));
+            }
+        }
+
+        // 4. Advance slot prompt history (matches seq 0 pos_next = pos + n_acc + 1) and emit tokens
+        slot.i_batch = -1;
+        slot.prompt.tokens.push_back(cur);
+        for (int i = 0; i < n_acc; ++i) {
+            slot.prompt.tokens.push_back(draft_toks[i]);
+        }
+
+        auto accept_special = [&](llama_token tok) {
+            return params_base.special ||
+                slot.task->params.sampling.preserved_tokens.find(tok) != slot.task->params.sampling.preserved_tokens.end();
+        };
+
+        for (size_t i = 0; i < accepted.size(); ++i) {
+            completion_token_output result;
+            result.tok          = accepted[i];
+            result.text_to_send = common_token_to_piece(slot.ctx_tgt, result.tok, accept_special(result.tok));
+            result.prob         = 1.0f;
+
+            slot.stats.n_gen += 1;
+            slot.stats.update_gen_last();
+
+            if (!process_token(result, slot)) {
+                slot.print_timings();
+                send_final_response(slot);
+                slot.release();
+                dory2_ld_clear_seq1();
+                return true;
+            }
+        }
+        slot.print_timings_tg();
+        return true;
+    }
+
+    void destroy() {
+        dory2_ld_clear_seq1();
+        dory2_ld.free_batch();
+        flush_prompt_cache();
         spec.reset();
         spec_init.reset();
 
@@ -1396,6 +1695,31 @@ private:
         n_ctx = llama_n_ctx(ctx_tgt);
 
         add_bos_token = llama_vocab_get_add_bos(vocab);
+
+        // Optional Dory2.0 single-model dual-loop speculative decoding (env: DORY2_LOOP_DRAFT=auto|2..5)
+        if (const char * ld = std::getenv("DORY2_LOOP_DRAFT");
+            ld && ld[0] != '\0' && std::strcmp(ld, "0") != 0 && std::strcmp(ld, "off") != 0) {
+            const int32_t n_loops = llama_dory2_get_num_loops(model_tgt);
+            if (n_loops > 1 && params_base.n_parallel == 1 && !has_spec && !has_mmproj &&
+                llama_n_seq_max(ctx_tgt) >= 2) {
+                dory2_ld.enabled = true;
+                if (std::strcmp(ld, "auto") == 0 || std::strcmp(ld, "1") == 0) {
+                    dory2_ld.adaptive = true;
+                    dory2_ld.fixed_d = 3;
+                } else {
+                    int parsed = std::atoi(ld);
+                    dory2_ld.adaptive = false;
+                    dory2_ld.fixed_d = std::max(1, std::min(5, parsed));
+                }
+                dory2_ld.cur_d = dory2_ld.adaptive ? 2 : dory2_ld.fixed_d;
+                SRV_INF("dory2 loop_draft enabled (1-loop -> %d-loop, mode=%s, n_seq_max=%u, zero-replay vsnap)\n",
+                        n_loops, dory2_ld.adaptive ? "auto(AIMD 1..5)" : std::to_string(dory2_ld.fixed_d).c_str(),
+                        llama_n_seq_max(ctx_tgt));
+            } else {
+                SRV_WRN("DORY2_LOOP_DRAFT ignored (n_loops=%d, n_parallel=%d, has_spec=%d, has_mmproj=%d, n_seq_max=%u)\n",
+                        n_loops, params_base.n_parallel, has_spec, has_mmproj, llama_n_seq_max(ctx_tgt));
+            }
+        }
 
         if (has_spec) {
             // spec_mtp doesn't use load a model internally, so we report 0.0 and 1.0 manually
@@ -3638,6 +3962,7 @@ private:
             if (all_idle) {
                 SRV_TRC("%s", "all slots are idle\n");
 
+                dory2_ld_clear_seq1();
                 metrics_flush_idle();
 
                 return; // skip further processing
@@ -3907,6 +4232,11 @@ private:
 
         std::vector<server_slot *> generating;
         std::vector<server_slot *> drafting;
+
+        // Dory2.0 loop_draft fast path (single-slot, zero-replay vsnap, lossless greedy + rejection sampling)
+        if (dory2_ld.enabled && slots.size() == 1 && dory2_ld_step(slots[0])) {
+            return;
+        }
 
         // determine which slots are generating and drafting
         iterate(slots, [&](server_slot & slot) {
