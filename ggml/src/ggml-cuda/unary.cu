@@ -796,3 +796,437 @@ void ggml_cuda_op_relu_sqr(ggml_backend_cuda_context & ctx, ggml_tensor * relu_n
         unary_cuda<op_relu_sqr>((const float *)src->data, (float *)sqr_node->data, k, stream);
     }
 }
+
+/* fused relu + sqr + sparse-column BF16 GEMV (for ReLU^2 MLP ffn_down decode) */
+
+static __global__ void transpose_bf16_kernel(
+        const nv_bfloat16 * __restrict__ src,
+        nv_bfloat16 * __restrict__ dst,
+        const int64_t K,
+        const int64_t M) {
+    __shared__ nv_bfloat16 tile[32][33];
+    const int64_t c_base = (int64_t) blockIdx.x * 32;
+    const int64_t r_base = (int64_t) blockIdx.y * 32;
+    const int tx = threadIdx.x;
+    const int ty = threadIdx.y;
+
+    for (int i = 0; i < 32; i += 8) {
+        const int64_t r = r_base + ty + i;
+        const int64_t c = c_base + tx;
+        if (r < M && c < K) {
+            tile[ty + i][tx] = src[r * K + c];
+        }
+    }
+    __syncthreads();
+
+    for (int i = 0; i < 32; i += 8) {
+        const int64_t c = c_base + ty + i;
+        const int64_t r = r_base + tx;
+        if (c < K && r < M) {
+            dst[c * M + r] = tile[tx][ty + i];
+        }
+    }
+}
+
+// Single-block deterministic ReLU^2 + stream compaction for K = 12288 (1024 threads, 12 elems/thread via 3 float4s)
+template <int ITEMS_PER_THREAD>
+static __global__ void relu_sqr_compact_f32_kernel(
+        const float * __restrict__ src,
+        uint16_t * __restrict__ d_idx,
+        float * __restrict__ d_val,
+        uint32_t * __restrict__ d_count,
+        const int K) {
+    __shared__ uint32_t warp_cnt[32];
+    __shared__ uint32_t warp_base[32];
+
+    const int tid = threadIdx.x;
+    const int lane = tid & 31;
+    const int wid = tid >> 5;
+
+    float vals[ITEMS_PER_THREAD];
+    uint16_t idxs[ITEMS_PER_THREAD];
+    uint32_t my_cnt = 0;
+
+    const int n_vec4 = K >> 2;
+    const float4 * src4 = reinterpret_cast<const float4 *>(src);
+
+    #pragma unroll
+    for (int g = 0; g < ITEMS_PER_THREAD / 4; ++g) {
+        const int v4_idx = g * 1024 + tid;
+        if (v4_idx < n_vec4) {
+            const float4 v = src4[v4_idx];
+            const int base = v4_idx << 2;
+            const float r0 = v.x > 0.0f ? v.x * v.x : 0.0f;
+            const float r1 = v.y > 0.0f ? v.y * v.y : 0.0f;
+            const float r2 = v.z > 0.0f ? v.z * v.z : 0.0f;
+            const float r3 = v.w > 0.0f ? v.w * v.w : 0.0f;
+            vals[g * 4 + 0] = r0; idxs[g * 4 + 0] = (uint16_t)(base + 0); my_cnt += (r0 > 0.0f);
+            vals[g * 4 + 1] = r1; idxs[g * 4 + 1] = (uint16_t)(base + 1); my_cnt += (r1 > 0.0f);
+            vals[g * 4 + 2] = r2; idxs[g * 4 + 2] = (uint16_t)(base + 2); my_cnt += (r2 > 0.0f);
+            vals[g * 4 + 3] = r3; idxs[g * 4 + 3] = (uint16_t)(base + 3); my_cnt += (r3 > 0.0f);
+        } else {
+            vals[g * 4 + 0] = 0.0f; vals[g * 4 + 1] = 0.0f;
+            vals[g * 4 + 2] = 0.0f; vals[g * 4 + 3] = 0.0f;
+        }
+    }
+
+    // Inclusive scan within warp
+    uint32_t incl = my_cnt;
+    #pragma unroll
+    for (int offset = 1; offset < 32; offset <<= 1) {
+        const uint32_t n = __shfl_up_sync(0xffffffffu, incl, offset);
+        if (lane >= offset) {
+            incl += n;
+        }
+    }
+    const uint32_t my_lane_off = incl - my_cnt;
+    if (lane == 31) {
+        warp_cnt[wid] = incl;
+    }
+    __syncthreads();
+
+    if (wid == 0) {
+        const uint32_t wc = warp_cnt[lane];
+        uint32_t wincl = wc;
+        #pragma unroll
+        for (int offset = 1; offset < 32; offset <<= 1) {
+            const uint32_t n = __shfl_up_sync(0xffffffffu, wincl, offset);
+            if (lane >= offset) {
+                wincl += n;
+            }
+        }
+        warp_base[lane] = wincl - wc;
+        if (lane == 31) {
+            *d_count = wincl;
+        }
+    }
+    __syncthreads();
+
+    uint32_t pos = warp_base[wid] + my_lane_off;
+    #pragma unroll
+    for (int q = 0; q < ITEMS_PER_THREAD; ++q) {
+        if (vals[q] > 0.0f) {
+            d_idx[pos] = idxs[q];
+            d_val[pos] = vals[q];
+            ++pos;
+        }
+    }
+}
+
+// Sparse-column AXPY: y[row] = sum_{p=0..count-1} d_val[p] * W_T[d_idx[p] * M + row]
+// Grid: (M/32), Block: 256 (8 warps). Each warp loads 32 contiguous BF16 (64B = 2 GDDR6 sectors).
+static __global__ void mul_mat_vec_sparse_bf16_T_kernel(
+        const nv_bfloat16 * __restrict__ W_T,
+        const uint16_t * __restrict__ d_idx,
+        const float * __restrict__ d_val,
+        const uint32_t * __restrict__ d_count,
+        float * __restrict__ dst,
+        const int M) {
+    __shared__ uint16_t s_idx[256];
+    __shared__ float s_val[256];
+    __shared__ float s_acc[8][32];
+
+    const int lane = threadIdx.x & 31;
+    const int wid = threadIdx.x >> 5;
+    const int row = blockIdx.x * 32 + lane;
+    const uint32_t count = *d_count;
+
+    float acc = 0.0f;
+    for (uint32_t base = 0; base < count; base += 256) {
+        const uint32_t tile = (count - base < 256u) ? (count - base) : 256u;
+        if ((uint32_t) threadIdx.x < tile) {
+            s_idx[threadIdx.x] = d_idx[base + threadIdx.x];
+            s_val[threadIdx.x] = d_val[base + threadIdx.x];
+        }
+        __syncthreads();
+
+        uint32_t p = wid;
+        for (; p + 24u < tile; p += 32u) {
+            const int64_t c0 = s_idx[p +  0];
+            const int64_t c1 = s_idx[p +  8];
+            const int64_t c2 = s_idx[p + 16];
+            const int64_t c3 = s_idx[p + 24];
+            const float v0 = s_val[p +  0];
+            const float v1 = s_val[p +  8];
+            const float v2 = s_val[p + 16];
+            const float v3 = s_val[p + 24];
+            const float w0 = __bfloat162float(__ldg(&W_T[c0 * M + row]));
+            const float w1 = __bfloat162float(__ldg(&W_T[c1 * M + row]));
+            const float w2 = __bfloat162float(__ldg(&W_T[c2 * M + row]));
+            const float w3 = __bfloat162float(__ldg(&W_T[c3 * M + row]));
+            acc = fmaf(v0, w0, acc);
+            acc = fmaf(v1, w1, acc);
+            acc = fmaf(v2, w2, acc);
+            acc = fmaf(v3, w3, acc);
+        }
+        for (; p < tile; p += 8u) {
+            const int64_t c = s_idx[p];
+            const float v = s_val[p];
+            acc = fmaf(v, __bfloat162float(__ldg(&W_T[c * M + row])), acc);
+        }
+        __syncthreads();
+    }
+
+    s_acc[wid][lane] = acc;
+    __syncthreads();
+    if (wid == 0) {
+        dst[row] = s_acc[0][lane] + s_acc[1][lane] + s_acc[2][lane] + s_acc[3][lane]
+                 + s_acc[4][lane] + s_acc[5][lane] + s_acc[6][lane] + s_acc[7][lane];
+    }
+}
+
+// Single-block zero-spill deterministic union ReLU^2 + compaction for batch B (2 <= B <= 8), K = 12288
+// Pass 1 computes active mask in a uint16_t register; Pass 2 reads active values from L2 cache (~240 KB total).
+template <int B>
+static __global__ void relu_sqr_compact_union_f32_kernel(
+        const float * __restrict__ src,
+        uint16_t * __restrict__ d_idx,
+        float * __restrict__ d_val,
+        uint32_t * __restrict__ d_count,
+        const int K) {
+    __shared__ uint32_t warp_cnt[32];
+    __shared__ uint32_t warp_base[32];
+
+    const int tid = threadIdx.x;
+    const int lane = tid & 31;
+    const int wid = tid >> 5;
+
+    uint32_t act_mask = 0u;
+    uint32_t my_cnt = 0u;
+
+    // Pass 1: identify union-active channels (bit q in act_mask)
+    #pragma unroll
+    for (int g = 0; g < 3; ++g) {
+        const int v4_idx = g * 1024 + tid;
+        uint32_t m4 = 0u;
+        #pragma unroll
+        for (int b = 0; b < B; ++b) {
+            const float4 v = reinterpret_cast<const float4 *>(src + (size_t) b * K)[v4_idx];
+            if (v.x > 0.0f) m4 |= 1u;
+            if (v.y > 0.0f) m4 |= 2u;
+            if (v.z > 0.0f) m4 |= 4u;
+            if (v.w > 0.0f) m4 |= 8u;
+        }
+        act_mask |= (m4 << (g * 4));
+        my_cnt += __popc(m4);
+    }
+
+    uint32_t incl = my_cnt;
+    #pragma unroll
+    for (int offset = 1; offset < 32; offset <<= 1) {
+        const uint32_t n = __shfl_up_sync(0xffffffffu, incl, offset);
+        if (lane >= offset) {
+            incl += n;
+        }
+    }
+    const uint32_t my_lane_off = incl - my_cnt;
+    if (lane == 31) {
+        warp_cnt[wid] = incl;
+    }
+    __syncthreads();
+
+    if (wid == 0) {
+        const uint32_t wc = warp_cnt[lane];
+        uint32_t wincl = wc;
+        #pragma unroll
+        for (int offset = 1; offset < 32; offset <<= 1) {
+            const uint32_t n = __shfl_up_sync(0xffffffffu, wincl, offset);
+            if (lane >= offset) {
+                wincl += n;
+            }
+        }
+        warp_base[lane] = wincl - wc;
+        if (lane == 31) {
+            *d_count = wincl;
+        }
+    }
+    __syncthreads();
+
+    // Pass 2: emit only active channels + squared ReLU values across B tokens
+    uint32_t pos = warp_base[wid] + my_lane_off;
+    #pragma unroll
+    for (int g = 0; g < 3; ++g) {
+        const int c_base = (g * 1024 + tid) * 4;
+        const uint32_t m4 = (act_mask >> (g * 4)) & 0xfu;
+        if (m4 == 0u) {
+            continue;
+        }
+        #pragma unroll
+        for (int q = 0; q < 4; ++q) {
+            if (m4 & (1u << q)) {
+                const int c = c_base + q;
+                d_idx[pos] = (uint16_t) c;
+                #pragma unroll
+                for (int b = 0; b < B; ++b) {
+                    const float x = src[(size_t) b * K + c];
+                    d_val[pos * B + b] = x > 0.0f ? x * x : 0.0f;
+                }
+                ++pos;
+            }
+        }
+    }
+}
+
+// Batched union sparse-column AXPY: reads each active W_T column ONCE for all B tokens
+template <int B>
+static __global__ void mul_mat_vec_sparse_bf16_T_batch_kernel(
+        const nv_bfloat16 * __restrict__ W_T,
+        const uint16_t * __restrict__ d_idx,
+        const float * __restrict__ d_val,
+        const uint32_t * __restrict__ d_count,
+        float * __restrict__ dst,
+        const int M) {
+    __shared__ uint16_t s_idx[128];
+    __shared__ float s_val[128 * B];
+    __shared__ float s_acc[8][B][32];
+
+    const int lane = threadIdx.x & 31;
+    const int wid = threadIdx.x >> 5;
+    const int row = blockIdx.x * 32 + lane;
+    const uint32_t count = *d_count;
+
+    float acc[B];
+    #pragma unroll
+    for (int b = 0; b < B; ++b) {
+        acc[b] = 0.0f;
+    }
+
+    for (uint32_t base = 0; base < count; base += 128) {
+        const uint32_t tile = (count - base < 128u) ? (count - base) : 128u;
+        if ((uint32_t) threadIdx.x < tile) {
+            s_idx[threadIdx.x] = d_idx[base + threadIdx.x];
+        }
+        for (uint32_t idx = (uint32_t) threadIdx.x; idx < tile * B; idx += 256u) {
+            s_val[idx] = d_val[base * B + idx];
+        }
+        __syncthreads();
+
+        uint32_t p = wid;
+        for (; p + 8u < tile; p += 16u) {
+            const int64_t c0 = s_idx[p];
+            const int64_t c1 = s_idx[p + 8];
+            const float w0 = __bfloat162float(__ldg(&W_T[c0 * M + row]));
+            const float w1 = __bfloat162float(__ldg(&W_T[c1 * M + row]));
+            #pragma unroll
+            for (int b = 0; b < B; ++b) {
+                acc[b] = fmaf(s_val[p * B + b], w0, acc[b]);
+                acc[b] = fmaf(s_val[(p + 8) * B + b], w1, acc[b]);
+            }
+        }
+        for (; p < tile; p += 8u) {
+            const int64_t c = s_idx[p];
+            const float w = __bfloat162float(__ldg(&W_T[c * M + row]));
+            #pragma unroll
+            for (int b = 0; b < B; ++b) {
+                acc[b] = fmaf(s_val[p * B + b], w, acc[b]);
+            }
+        }
+        __syncthreads();
+    }
+
+    #pragma unroll
+    for (int b = 0; b < B; ++b) {
+        s_acc[wid][b][lane] = acc[b];
+    }
+    __syncthreads();
+    if (wid == 0) {
+        #pragma unroll
+        for (int b = 0; b < B; ++b) {
+            dst[(size_t) b * M + row] =
+                  s_acc[0][b][lane] + s_acc[1][b][lane] + s_acc[2][b][lane] + s_acc[3][b][lane]
+                + s_acc[4][b][lane] + s_acc[5][b][lane] + s_acc[6][b][lane] + s_acc[7][b][lane];
+        }
+    }
+}
+
+bool ggml_cuda_op_relu_sqr_mul_mat(
+        ggml_backend_cuda_context & ctx,
+        ggml_tensor * relu_node,
+        ggml_tensor * sqr_node,
+        ggml_tensor * mm_node) {
+    GGML_UNUSED(sqr_node);
+    const ggml_tensor * src = relu_node->src[0];
+    const ggml_tensor * W   = mm_node->src[0];
+    const int64_t K = W->ne[0];
+    const int64_t M = W->ne[1];
+    const int64_t B = src->ne[1];
+    if (K != 12288 || (M % 32) != 0 || B < 1 || B > 8) {
+        return false;
+    }
+
+    cudaStream_t stream = ctx.stream();
+    cudaStreamCaptureStatus cap_status = cudaStreamCaptureStatusNone;
+    const bool capturing = (cudaStreamIsCapturing(stream, &cap_status) == cudaSuccess) &&
+                           (cap_status != cudaStreamCaptureStatusNone);
+
+    auto it = ctx.sparse_bf16_cache.find(W->data);
+    if (it == ctx.sparse_bf16_cache.end() || it->second.K != K || it->second.M != M) {
+        if (capturing) {
+            return false;
+        }
+        ggml_cuda_set_device(ctx.device);
+
+        // Ensure scratch buffers exist (sized for max batch B=8)
+        if (ctx.sparse_act_idx == nullptr) {
+            CUDA_CHECK(cudaMalloc(&ctx.sparse_act_idx, 16384 * sizeof(uint16_t)));
+            CUDA_CHECK(cudaMalloc(&ctx.sparse_act_val, 16384 * 8 * sizeof(float)));
+            CUDA_CHECK(cudaMalloc(&ctx.sparse_act_cnt, sizeof(uint32_t)));
+        }
+
+        // Leave at least 1 GiB free VRAM
+        size_t free_bytes = 0, total_bytes = 0;
+        CUDA_CHECK(cudaMemGetInfo(&free_bytes, &total_bytes));
+        const size_t need_bytes = (size_t) K * (size_t) M * sizeof(nv_bfloat16);
+        if (free_bytes < need_bytes + (1024ULL * 1024ULL * 1024ULL)) {
+            return false;
+        }
+
+        void * data_T = nullptr;
+        CUDA_CHECK(cudaMalloc(&data_T, need_bytes));
+        const dim3 grid((K + 31) / 32, (M + 31) / 32);
+        const dim3 block(32, 8);
+        transpose_bf16_kernel<<<grid, block, 0, stream>>>(
+            (const nv_bfloat16 *) W->data, (nv_bfloat16 *) data_T, K, M);
+        CUDA_CHECK(cudaGetLastError());
+
+        ggml_backend_cuda_context::sparse_bf16_entry entry;
+        entry.data_T = data_T;
+        entry.K = K;
+        entry.M = M;
+        entry.bytes = need_bytes;
+        it = ctx.sparse_bf16_cache.insert_or_assign(W->data, entry).first;
+    }
+
+    auto * idx_ptr = (uint16_t *) ctx.sparse_act_idx;
+    auto * val_ptr = (float *) ctx.sparse_act_val;
+    auto * cnt_ptr = (uint32_t *) ctx.sparse_act_cnt;
+    auto * wt_ptr  = (const nv_bfloat16 *) it->second.data_T;
+    auto * src_ptr = (const float *) src->data;
+    auto * dst_ptr = (float *) mm_node->data;
+
+    #define LAUNCH_BATCH(BS) \
+        relu_sqr_compact_union_f32_kernel<BS><<<1, 1024, 0, stream>>>(src_ptr, idx_ptr, val_ptr, cnt_ptr, (int) K); \
+        CUDA_CHECK(cudaGetLastError()); \
+        mul_mat_vec_sparse_bf16_T_batch_kernel<BS><<<(int)(M / 32), 256, 0, stream>>>(wt_ptr, idx_ptr, val_ptr, cnt_ptr, dst_ptr, (int) M); \
+        CUDA_CHECK(cudaGetLastError());
+
+    switch (B) {
+        case 1:
+            relu_sqr_compact_f32_kernel<12><<<1, 1024, 0, stream>>>(src_ptr, idx_ptr, val_ptr, cnt_ptr, (int) K);
+            CUDA_CHECK(cudaGetLastError());
+            mul_mat_vec_sparse_bf16_T_kernel<<<(int)(M / 32), 256, 0, stream>>>(wt_ptr, idx_ptr, val_ptr, cnt_ptr, dst_ptr, (int) M);
+            CUDA_CHECK(cudaGetLastError());
+            break;
+        case 2: LAUNCH_BATCH(2); break;
+        case 3: LAUNCH_BATCH(3); break;
+        case 4: LAUNCH_BATCH(4); break;
+        case 5: LAUNCH_BATCH(5); break;
+        case 6: LAUNCH_BATCH(6); break;
+        case 7: LAUNCH_BATCH(7); break;
+        case 8: LAUNCH_BATCH(8); break;
+        default: return false;
+    }
+    #undef LAUNCH_BATCH
+
+    return true;
+}

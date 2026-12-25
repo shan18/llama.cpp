@@ -3,6 +3,7 @@
 #include "ggml.h"
 #include "llama-arch.h"
 #include "llama-graph.h"
+#include "llama-memory-hybrid.h"
 #include "llama-impl.h"
 #include "llama-batch.h"
 #include "llama-io.h"
@@ -994,6 +995,12 @@ void llama_context::sched_reserve() {
         res->set_max_nodes(max_nodes);
         res->reset();
     }
+    for (auto & res : dory2_gf_cache) {
+        if (res) {
+            res->set_max_nodes(max_nodes);
+            res->reset();
+        }
+    }
 
     // with the MoE cache only the first reserve creates the scheduler (no pipeline parallelism), the later ones reuse it
     const bool sched_created = !sched;
@@ -1261,6 +1268,11 @@ bool llama_context::memory_update(bool optimize) {
         // TODO: make mctx->apply() report if a graph reserve is needed, then reset graph results only if the memory module reset the scheduler
         for (auto & res : gf_res_prev) {
             res->reset();
+        }
+        for (auto & res : dory2_gf_cache) {
+            if (res) {
+                res->reset();
+            }
         }
         gf_res_prev_active = nullptr;
 
@@ -2084,7 +2096,7 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         return nullptr;
     }
 
-    auto * res = get_gf_res_prev();
+    auto * res = get_gf_res_prev(ubatch.n_tokens);
     auto * gf  = res->get_gf();
 
     // the new graph parameters
@@ -3239,7 +3251,15 @@ llm_graph_result * llama_context::get_gf_res_reserve() const {
     return static_cast<llm_graph_result *>(gf_res_reserve.get());
 }
 
-llm_graph_result * llama_context::get_gf_res_prev() {
+llm_graph_result * llama_context::get_gf_res_prev(uint32_t n_tokens) {
+    if (n_outputs > 0 && n_tokens >= 1 && n_tokens <= 8 &&
+        (dory2_active_loops == 1 || dory2_capture_vsnap)) {
+        const size_t idx = (dory2_capture_vsnap ? 8u : 0u) + (size_t)(n_tokens - 1);
+        if (!dory2_gf_cache[idx]) {
+            dory2_gf_cache[idx] = std::make_unique<llm_graph_result>(graph_max_nodes());
+        }
+        return dory2_gf_cache[idx].get();
+    }
     return gf_res_prev[n_outputs > 0].get();
 }
 
@@ -3315,6 +3335,11 @@ ggml_cgraph * llama_context::graph_reserve(
     // when the scheduler is reset, we cannot reuse old graphs, so we reset the previous graph results
     for (auto & res : gf_res_prev) {
         res->reset();
+    }
+    for (auto & res : dory2_gf_cache) {
+        if (res) {
+            res->reset();
+        }
     }
     gf_res_prev_active = nullptr;
 
@@ -3402,6 +3427,8 @@ llm_graph_params llama_context::graph_params(
         /*.n_outputs   =*/ n_outputs,
         /*.cb          =*/ graph_get_cb(),
         /*.res         =*/ res,
+        /*.dory2_active_loops =*/ dory2_active_loops,
+        /*.dory2_capture_vsnap =*/ dory2_capture_vsnap,
     };
 }
 
@@ -4704,7 +4731,7 @@ void llama_context::opt_epoch_iter(
                 break;
             }
 
-            auto * res = get_gf_res_prev();
+            auto * res = get_gf_res_prev(ubatch.n_tokens);
 
             const auto gparams = graph_params(res, ubatch, mctx.get(), ctx_type_to_graph_type(cparams.ctx_type));
 
@@ -5598,4 +5625,71 @@ bool llama_get_compute_shareable(const struct llama_context * ctx) {
 
 llama_context * llama_get_ctx_other(struct llama_context * ctx) {
     return ctx->get_cparams().ctx_other;
+}
+
+int32_t llama_dory2_get_num_loops(const struct llama_model * model) {
+    return model ? (int32_t) model->dory2_num_loops() : 0;
+}
+
+void llama_dory2_set_active_loops(struct llama_context * ctx, int32_t loops) {
+    ctx->set_dory2_active_loops(loops);
+}
+
+void llama_dory2_set_capture_vsnap(struct llama_context * ctx, bool enable) {
+    if (enable) {
+        if (auto * hybrid = dynamic_cast<llama_memory_hybrid *>(ctx->get_memory())) {
+            hybrid->get_mem_recr()->ensure_vsnap();
+        }
+    }
+    ctx->set_dory2_capture_vsnap(enable);
+}
+
+bool llama_dory2_commit_verify(struct llama_context * ctx, llama_seq_id seq_id, int32_t n_keep, int32_t n_verify) {
+    ctx->synchronize();
+    auto * mem = ctx->get_memory();
+    if (auto * hybrid = dynamic_cast<llama_memory_hybrid *>(mem)) {
+        const llama_pos new_pos = hybrid->get_mem_recr()->commit_verify_gpu(seq_id, n_keep, n_verify);
+        if (new_pos < 0) {
+            return false;
+        }
+        if (n_keep < n_verify) {
+            hybrid->get_mem_attn()->seq_rm(seq_id, new_pos + 1, -1);
+        }
+        return true;
+    }
+    return false;
+}
+
+bool llama_dory2_save_recr(struct llama_context * ctx, llama_seq_id seq_id) {
+    ctx->synchronize();
+    auto * mem = ctx->get_memory();
+    if (auto * hybrid = dynamic_cast<llama_memory_hybrid *>(mem)) {
+        int32_t skip_lo = -1, skip_hi = -1;
+        if (seq_id == 1) {
+            ctx->get_model().dory2_draft_skip_range(skip_lo, skip_hi);
+        }
+        return hybrid->get_mem_recr()->save_seq_gpu(seq_id, skip_lo, skip_hi);
+    }
+    return false;
+}
+
+bool llama_dory2_restore_recr(struct llama_context * ctx, llama_seq_id seq_id) {
+    ctx->synchronize();
+    auto * mem = ctx->get_memory();
+    if (auto * hybrid = dynamic_cast<llama_memory_hybrid *>(mem)) {
+        auto * recr = hybrid->get_mem_recr();
+        int32_t skip_lo = -1, skip_hi = -1;
+        if (seq_id == 1) {
+            ctx->get_model().dory2_draft_skip_range(skip_lo, skip_hi);
+        }
+        if (!recr->restore_seq_gpu(seq_id, skip_lo, skip_hi)) {
+            return false;
+        }
+        const llama_pos saved_pos = recr->get_saved_pos(seq_id);
+        if (saved_pos >= 0) {
+            hybrid->get_mem_attn()->seq_rm(seq_id, saved_pos + 1, -1);
+        }
+        return true;
+    }
+    return false;
 }

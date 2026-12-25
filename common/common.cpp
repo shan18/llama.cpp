@@ -1788,6 +1788,18 @@ common_init_result::common_init_result(common_params & params, bool model_only) 
         cparams.n_seq_max  *= 2;
     }
 
+    if (llama_dory2_get_num_loops(model) > 1 && cparams.n_seq_max == 1) {
+        const char * ld = std::getenv("DORY2_LOOP_DRAFT");
+        if (ld && ld[0] != '\0' && std::strcmp(ld, "0") != 0 && std::strcmp(ld, "off") != 0) {
+            params.kv_unified   = true;
+            cparams.kv_unified  = true;
+            cparams.n_seq_max   = 2;
+            if (cparams.n_outputs_max != 0) {
+                cparams.n_outputs_max = std::max(cparams.n_outputs_max, 8u);
+            }
+        }
+    }
+
     // embeddings need the whole batch in one ubatch, so n_batch must not be larger than n_ubatch
     // (server.cpp does this check for --embedding, but before the model is loaded)
     if (cparams.embeddings && cparams.n_batch > cparams.n_ubatch) {

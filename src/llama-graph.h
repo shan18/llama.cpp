@@ -933,6 +933,9 @@ struct llm_graph_params {
 
     llm_graph_result * res;
 
+    int32_t dory2_active_loops = 0;
+    bool    dory2_capture_vsnap = false;
+
     // return true if the "other" params would result in a graph with the same topology as with the current params
     //   having the same topology allows us to reuse the graph in some cases
     bool allow_reuse(const llm_graph_params & other) const {
@@ -971,6 +974,11 @@ struct llm_graph_params {
         }
 
         if (n_outputs != other.n_outputs) {
+            return false;
+        }
+
+        if (dory2_active_loops != other.dory2_active_loops ||
+            dory2_capture_vsnap != other.dory2_capture_vsnap) {
             return false;
         }
 

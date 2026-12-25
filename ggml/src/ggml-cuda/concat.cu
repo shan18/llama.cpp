@@ -205,6 +205,79 @@ static __global__ void __launch_bounds__(CUDA_CONCAT_BLOCK_SIZE)
     }
 }
 
+// fast coalesced kernel for dim == 0 with small ne0 (e.g. build_conv_state: [d_conv-1, cd, ns] + [nt, cd, ns])
+template <typename T>
+static __global__ void __launch_bounds__(256)
+    concat_dim0_small_ne0(
+        const char * src0,
+        const char * src1,
+              T    * dst,
+           int64_t   ne00,
+           int64_t   ne10,
+           int64_t   ne0,
+           int64_t   ne1,
+           int64_t   ne2,
+          uint64_t   nb00,
+          uint64_t   nb01,
+          uint64_t   nb02,
+          uint64_t   nb10,
+          uint64_t   nb11,
+          uint64_t   nb12,
+              bool   src0_row_cont) {
+    constexpr int MAX_NE0 = 16;
+    constexpr int STRIDE  = MAX_NE0 + 1;
+    __shared__ T tile[8][32 * STRIDE];
+
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int64_t base_i1 = ((int64_t) blockIdx.x * 8 + warp) * 32;
+    if (base_i1 >= ne1) {
+        return;
+    }
+    const int valid = (int) (ne1 - base_i1 < 32 ? ne1 - base_i1 : 32);
+
+    for (int64_t i2 = blockIdx.y; i2 < ne2; i2 += gridDim.y) {
+        const char * s0_plane = src0 + i2 * nb02;
+        const char * s1_plane = src1 + i2 * nb12;
+        T * d_warp = dst + (i2 * ne1 + base_i1) * ne0;
+
+        if (src0_row_cont) {
+            const T * s0_warp = (const T *) s0_plane + base_i1 * ne00;
+            const int n0 = (int) (valid * ne00);
+            for (int t = lane; t < n0; t += 32) {
+                const int r = t / (int) ne00;
+                const int c = t - r * (int) ne00;
+                tile[warp][r * STRIDE + c] = s0_warp[t];
+            }
+        } else if (lane < valid) {
+            const char * s0_row = s0_plane + (base_i1 + lane) * nb01;
+            for (int c = 0; c < ne00; ++c) {
+                tile[warp][lane * STRIDE + c] = *(const T *) (s0_row + c * nb00);
+            }
+        }
+
+        if (lane < valid) {
+            const char * s1_row = s1_plane + (base_i1 + lane) * nb11;
+            for (int c = 0; c < ne10; ++c) {
+                tile[warp][lane * STRIDE + ne00 + c] = *(const T *) (s1_row + c * nb10);
+            }
+        }
+
+        __syncwarp();
+
+        const int total = (int) (valid * ne0);
+        for (int t = lane; t < total; t += 32) {
+            const int r = t / (int) ne0;
+            const int c = t - r * (int) ne0;
+            d_warp[t] = tile[warp][r * STRIDE + c];
+        }
+
+        if (i2 + gridDim.y < ne2) {
+            __syncwarp();
+        }
+    }
+}
+
 // non-contiguous kernel (slow)
 template <typename T, int dim>
 static __global__ void __launch_bounds__(CUDA_CONCAT_BLOCK_SIZE)
@@ -264,6 +337,23 @@ static void concat_cuda(const ggml_tensor * src0, const ggml_tensor * src1, ggml
 
         CUDA_CHECK(cudaMemcpyAsync((char *) dst->data,         src0->data, size0, cudaMemcpyDeviceToDevice, stream));
         CUDA_CHECK(cudaMemcpyAsync((char *) dst->data + size0, src1->data, size1, cudaMemcpyDeviceToDevice, stream));
+    } else if (dim == 0 &&
+               dst->ne[0] > 0 && dst->ne[0] <= 16 &&
+               dst->ne[3] == 1 && src0->ne[3] == 1 && src1->ne[3] == 1 &&
+               src0->ne[1] == dst->ne[1] && src0->ne[2] == dst->ne[2] &&
+               dst->nb[0] == sizeof(T) &&
+               dst->nb[1] == (size_t) dst->ne[0] * sizeof(T) &&
+               dst->nb[2] == (size_t) dst->ne[0] * dst->ne[1] * sizeof(T)) {
+        GGML_ASSERT(!ggml_is_quantized(src0->type));
+        const bool src0_row_cont = (src0->nb[0] == sizeof(T) && src0->nb[1] == (size_t) src0->ne[0] * sizeof(T));
+        const int64_t grid_x = (dst->ne[1] + 255) / 256;
+        dim3 grid_dim(grid_x, std::min<int64_t>(dst->ne[2], 65535), 1);
+        concat_dim0_small_ne0<T><<<grid_dim, 256, 0, stream>>>(
+            (const char *) src0->data, (const char *) src1->data, (T *) dst->data,
+            src0->ne[0], dst->ne[0] - src0->ne[0], dst->ne[0], dst->ne[1], dst->ne[2],
+            src0->nb[0], src0->nb[1], src0->nb[2],
+            src1->nb[0], src1->nb[1], src1->nb[2],
+            src0_row_cont);
     } else {
         GGML_ASSERT(!ggml_is_quantized(src0->type));
 

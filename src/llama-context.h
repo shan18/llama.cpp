@@ -63,6 +63,9 @@ struct llama_context {
     const llama_model   & get_model()   const;
     const llama_cparams & get_cparams() const;
 
+    void set_dory2_active_loops(int32_t loops) { dory2_active_loops = loops; }
+    void set_dory2_capture_vsnap(bool enable) { dory2_capture_vsnap = enable; }
+
     ggml_backend_sched_t get_sched() const;
 
     uint32_t n_ctx()     const;
@@ -298,7 +301,7 @@ public:
     bool set_sampler(llama_seq_id seq_id, llama_sampler * sampler);
 
 private:
-    llm_graph_result * get_gf_res_prev();
+    llm_graph_result * get_gf_res_prev(uint32_t n_tokens = 0);
 
     llm_graph_params graph_params(
                         llm_graph_result * res,
@@ -357,6 +360,9 @@ private:
     const llama_model & model;
 
     llama_cparams cparams;
+
+    int32_t dory2_active_loops = 0;
+    bool    dory2_capture_vsnap = false;
 
     llama_adapter_cvec_ptr  cvec;
     llama_adapter_loras_ptr loras;
@@ -484,6 +490,8 @@ private:
 
     // Separate arenas give batches with and without outputs distinct CUDA graph cache keys.
     std::array<llm_graph_result_ptr, 2> gf_res_prev;
+    // Lazy arenas for Dory2.0 loop_draft: [0..7] = 1-loop (bs=1..8), [8..15] = vsnap verify (bs=1..8).
+    std::array<llm_graph_result_ptr, 16> dory2_gf_cache;
     llm_graph_result_ptr gf_res_reserve;
 
     llm_graph_result * gf_res_prev_active = nullptr;

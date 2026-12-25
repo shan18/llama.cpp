@@ -30,6 +30,14 @@ public:
 
     ~llama_memory_recurrent() = default;
 
+    bool save_seq_gpu   (llama_seq_id seq_id, int32_t skip_lo = -1, int32_t skip_hi = -1);
+    bool restore_seq_gpu(llama_seq_id seq_id, int32_t skip_lo = -1, int32_t skip_hi = -1);
+    llama_pos get_saved_pos(llama_seq_id seq_id) const { return (seq_id >= 0 && seq_id < 2 && snaps[seq_id].valid) ? snaps[seq_id].cell.pos : -1; }
+
+    static constexpr int MAX_VSNAP = 8;
+    bool ensure_vsnap();
+    llama_pos commit_verify_gpu(llama_seq_id seq_id, int32_t n_keep, int32_t n_verify);
+
     //
     // llama_memory_i
     //
@@ -131,6 +139,10 @@ public:
     std::vector<ggml_tensor *> spv_l;
     std::vector<ggml_tensor *> spgb_l;
 
+    // per-token verify snapshots for zero-replay speculative rollback [n_embd_r/s, MAX_VSNAP]
+    std::vector<ggml_tensor *> vsnap_r;
+    std::vector<ggml_tensor *> vsnap_s;
+
 private:
     //const llama_model & model;
     const llama_hparams & hparams;
@@ -156,6 +168,18 @@ private:
     bool state_read_data(llama_io_read_i & io, uint32_t cell_count);
 
     void state_clear(llama_seq_id seq_id, uint32_t cell_head, uint32_t cell_count);
+
+    struct gpu_snapshot {
+        bool valid = false;
+        llama_seq_id seq_id = -1;
+        int32_t tail = -1;
+        mem_cell cell;
+        std::vector<ggml_tensor *> r_buf;
+        std::vector<ggml_tensor *> s_buf;
+        llama_memory_bufs bufs { false };
+    };
+    gpu_snapshot snaps[2];
+    llama_memory_bufs vsnap_bufs { false };
 };
 
 class llama_memory_recurrent_context : public llama_memory_context_i {
@@ -200,6 +224,8 @@ public:
     ggml_tensor * get_spk_l (int32_t il) const;
     ggml_tensor * get_spv_l (int32_t il) const;
     ggml_tensor * get_spgb_l(int32_t il) const;
+    ggml_tensor * get_vsnap_r(int32_t il) const;
+    ggml_tensor * get_vsnap_s(int32_t il) const;
 
     int32_t s_copy(int i) const;
 

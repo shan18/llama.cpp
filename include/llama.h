@@ -1778,6 +1778,14 @@ extern "C" {
             ggml_opt_epoch_callback   callback_train,
             ggml_opt_epoch_callback   callback_eval);
 
+    // Dory2.0 loop_draft helpers (0 = default full model loops, 1 = single-loop draft)
+    LLAMA_API int32_t llama_dory2_get_num_loops  (const struct llama_model * model);
+    LLAMA_API void    llama_dory2_set_active_loops (struct llama_context * ctx, int32_t loops);
+    LLAMA_API void    llama_dory2_set_capture_vsnap(struct llama_context * ctx, bool enable);
+    LLAMA_API bool    llama_dory2_save_recr        (struct llama_context * ctx, llama_seq_id seq_id);
+    LLAMA_API bool    llama_dory2_restore_recr     (struct llama_context * ctx, llama_seq_id seq_id);
+    LLAMA_API bool    llama_dory2_commit_verify    (struct llama_context * ctx, llama_seq_id seq_id, int32_t n_keep, int32_t n_verify);
+
 #ifdef __cplusplus
 }
 #endif

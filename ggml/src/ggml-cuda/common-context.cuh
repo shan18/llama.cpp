@@ -194,6 +194,17 @@ struct ggml_backend_cuda_context {
 
     int curr_stream_no = 0;
 
+    struct sparse_bf16_entry {
+        void * data_T = nullptr;
+        int64_t K = 0;
+        int64_t M = 0;
+        size_t bytes = 0;
+    };
+    std::unordered_map<const void *, sparse_bf16_entry> sparse_bf16_cache;
+    void * sparse_act_idx = nullptr;
+    void * sparse_act_val = nullptr;
+    void * sparse_act_cnt = nullptr;
+
     // [TAG_CONVERT_SCRATCH] convert scratches written in the current graph_compute call
     std::vector<ggml_tensor *> convert_written;
 

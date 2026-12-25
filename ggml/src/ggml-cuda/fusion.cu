@@ -1243,6 +1243,45 @@ static bool ggml_cuda_can_fuse(const struct ggml_cgraph *                cgraph,
         return false;
     }
 
+    if (ops.size() == 3 && ops.begin()[0] == GGML_OP_UNARY && ops.begin()[1] == GGML_OP_SQR && ops.begin()[2] == GGML_OP_MUL_MAT
+     && unary_ops.size() == 1 && unary_ops.begin()[0] == GGML_UNARY_OP_RELU) {
+        static const bool sparse_relu2_enabled =
+            (std::getenv("GGML_CUDA_SPARSE_RELU2") == nullptr || std::atoi(std::getenv("GGML_CUDA_SPARSE_RELU2")) != 0);
+        if (!sparse_relu2_enabled) {
+            return false;
+        }
+        if (!ggml_can_fuse_subgraph(cgraph, node_idx, ops, { node_idx + 2 })) {
+            return false;
+        }
+        const ggml_tensor * unary = cgraph->nodes[node_idx];
+        const ggml_tensor * sqr   = cgraph->nodes[node_idx + 1];
+        const ggml_tensor * mm    = cgraph->nodes[node_idx + 2];
+
+        if (ggml_get_unary_op(unary) != GGML_UNARY_OP_RELU) {
+            return false;
+        }
+        if (sqr->src[0] != unary || mm->src[1] != sqr) {
+            return false;
+        }
+        const ggml_tensor * src = unary->src[0];
+        const ggml_tensor * W   = mm->src[0];
+        if (src->type != GGML_TYPE_F32 || unary->type != GGML_TYPE_F32 ||
+            sqr->type != GGML_TYPE_F32 || mm->type != GGML_TYPE_F32 ||
+            W->type != GGML_TYPE_BF16) {
+            return false;
+        }
+        if (!ggml_is_contiguous(src) || !ggml_is_contiguous(W) || !ggml_is_contiguous(mm)) {
+            return false;
+        }
+        if (src->ne[0] != 12288 || src->ne[1] < 1 || src->ne[1] > 8 || src->ne[2] != 1 || src->ne[3] != 1 ||
+            W->ne[0] != 12288 || W->ne[1] != 3072 || W->ne[2] != 1 || W->ne[3] != 1 ||
+            mm->ne[0] != 3072 || mm->ne[1] != src->ne[1] || mm->ne[2] != 1 || mm->ne[3] != 1) {
+            return false;
+        }
+        int out_nodes[] = { node_idx + 2 };
+        return ggml_cuda_check_fusion_memory_ranges(cgraph, node_idx, 3, out_nodes, 1);
+    }
+
     if (!ggml_can_fuse(cgraph, node_idx, ops)) {
         return false;
     }
@@ -2563,6 +2602,12 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
         ggml_cuda_can_fuse(cgraph, i, { GGML_OP_UNARY, GGML_OP_MUL }, { GGML_UNARY_OP_SOFTPLUS })) {
         ggml_cuda_op_unary_mul(*cuda_ctx, node, cgraph->nodes[i + 1]);
         return 1;
+    }
+
+    if (ggml_cuda_can_fuse(cgraph, i, { GGML_OP_UNARY, GGML_OP_SQR, GGML_OP_MUL_MAT }, { GGML_UNARY_OP_RELU })) {
+        if (ggml_cuda_op_relu_sqr_mul_mat(*cuda_ctx, node, cgraph->nodes[i + 1], cgraph->nodes[i + 2])) {
+            return 2;
+        }
     }
 
     if (ggml_cuda_can_fuse(cgraph, i, { GGML_OP_UNARY, GGML_OP_SQR }, { GGML_UNARY_OP_RELU })) {
