@@ -601,6 +601,18 @@ static ggml_type llama_tensor_get_type_impl(quantize_state_impl & qs, ggml_type 
         if (ggml_is_quantized(new_type) && bits_per_weight(new_type) < bits_per_weight(GGML_TYPE_Q8_0)) { new_type = GGML_TYPE_Q8_0; }
     }
 
+    // dory2: loop conditioning projections multiply a [n_cond, 1] vector (no imatrix data) and
+    // low-rank recurrent adapters / Householder decay gates compound across K loops; floor at Q8_0
+    if (arch == LLM_ARCH_DORY2 && (
+        name.find("loop_")            != std::string::npos ||
+        name.find("ssm_alpha.weight") != std::string::npos ||
+        name.find("ssm_beta.weight")  != std::string::npos ||
+        name == "state_update.weight")) {
+        if (ggml_is_quantized(new_type) && bits_per_weight(new_type) < bits_per_weight(GGML_TYPE_Q8_0)) {
+            new_type = GGML_TYPE_Q8_0;
+        }
+    }
+
     // for arches that share the same tensor between the token embeddings and the output,
     // we quantize the token embeddings with the quantization of the output tensor
     if (category == TENSOR_CATEGORY_OUTPUT || (qs.has_tied_embeddings && category == TENSOR_CATEGORY_TOKEN_EMBD)) {
