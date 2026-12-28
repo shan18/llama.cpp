@@ -3506,6 +3506,7 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                     // only the sparse-attention architectures use llama_memory_hybrid_idx
                     // a null filter_idx means the GGUF has no indexer tensors
                     llama_memory_hybrid::layer_filter_cb filter_idx  = nullptr;
+                    llama_memory_i::layer_extra_rows_cb extra_rows_attn = nullptr;
                     const bool needs_mem_idx = (arch == LLM_ARCH_QWEN4EXP || arch == LLM_ARCH_KIMI_K31);
                     if (arch == LLM_ARCH_KIMI_K31) {
                         // DSA layers keep a K-only MLA cache plus a per-token indexer key cache,
@@ -3532,6 +3533,15 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                         filter_recr = [&](uint32_t il) {
                             return hparams.is_recr(il) && hparams.n_ff(il) == 0;
                         };
+                        if (arch == LLM_ARCH_DORY2) {
+                            const auto & dory2 = static_cast<const llama_model_dory2 &>(*this);
+                            if (dory2.hybrid_kv) {
+                                const uint32_t n_extra = dory2.hybrid_extra_rows(cparams.n_ctx_seq, cparams.n_ubatch, cparams.n_seq_max);
+                                extra_rows_attn = [&dory2, n_extra](int32_t il) -> uint32_t {
+                                    return dory2.is_hybrid_recurrent_attn(il) ? n_extra : 0;
+                                };
+                            }
+                        }
                     } else if (arch == LLM_ARCH_QWEN3NEXT || arch == LLM_ARCH_QWEN35 || arch == LLM_ARCH_QWEN35MOE || arch == LLM_ARCH_CLOVER_MOE || arch == LLM_ARCH_QWEN4EXP || arch == LLM_ARCH_MINIMAX_01 ||
                                arch == LLM_ARCH_ZONOS3) {
                         filter_attn = [&](uint32_t il) {
@@ -3619,7 +3629,8 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                             /* offload           */ cparams.offload_kqv,
                             /* unified           */ cparams.kv_unified,
                             /* filter_attn       */ std::move(filter_attn),
-                            /* filter_recr       */ std::move(filter_recr));
+                            /* filter_recr       */ std::move(filter_recr),
+                            /* extra_rows_attn   */ std::move(extra_rows_attn));
                     }
                 } else {
                     llama_kv_cache::layer_filter_cb filter = nullptr;

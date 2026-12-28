@@ -394,10 +394,13 @@ llama_context::llama_context(
     cparams.kv_unified     = params.kv_unified;
     cparams.kv_quantized   = ggml_is_quantized(params.type_k) || ggml_is_quantized(params.type_v);
 
-    // the Hy4 flash pools gather their members from a single KV stream
-    if (model.arch == LLM_ARCH_HY_V4_FLASH && !cparams.kv_unified && cparams.n_seq_max > 1) {
+    // the Hy4 flash pools and Dory 2.0 hybrid KV cache gather rows from a single KV stream
+    if ((model.arch == LLM_ARCH_HY_V4_FLASH || model.needs_unified_kv()) && !cparams.kv_unified && cparams.n_seq_max > 1) {
         LLAMA_LOG_WARN("%s: %s needs a unified KV cache, the sequences share n_ctx\n", __func__, llm_arch_name(model.arch));
         cparams.kv_unified = true;
+    }
+    if (model.needs_flash_attn() && params.flash_attn_type == LLAMA_FLASH_ATTN_TYPE_DISABLED) {
+        throw std::runtime_error("hybrid KV cache requires flash attention (--flash-attn on)");
     }
 
     cparams.moe_cache_size      = params.moe_cache_size;

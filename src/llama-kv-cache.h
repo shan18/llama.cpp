@@ -116,7 +116,9 @@ public:
         // a model can hold more than one cache, so the tensor names have to stay unique
                  const char *   name_tag = "",
         // lightning indexer keys are rotated with the indexer RoPE parameters
-                       bool   is_indexer = false);
+                       bool   is_indexer = false,
+        // optional extra rows per layer appended after [0, kv_size)
+        const layer_extra_rows_cb & extra_rows = nullptr);
 
     ~llama_kv_cache() = default;
 
@@ -207,6 +209,10 @@ public:
     ggml_tensor * get_k(ggml_context * ctx, int32_t il, uint32_t n_kv, const slot_info & sinfo) const;
     ggml_tensor * get_v(ggml_context * ctx, int32_t il, uint32_t n_kv, const slot_info & sinfo) const;
 
+    // get full views including any extra_rows appended after [0, kv_size) (requires n_stream == 1, !v_trans)
+    ggml_tensor * get_k_full(ggml_context * ctx, int32_t il) const;
+    ggml_tensor * get_v_full(ggml_context * ctx, int32_t il) const;
+
     ggml_tensor * get_k_scale(int32_t il) const;
     ggml_tensor * get_v_scale(int32_t il) const;
 
@@ -248,6 +254,16 @@ public:
     void set_input_k_shift(ggml_tensor * dst) const;
 
     void set_input_attn_mask (const llm_attn_mask & attn_mask, const llama_ubatch * ubatch, bool causal_attn) const;
+    void set_input_dory2_hybrid(
+            ggml_tensor         * k_idxs,
+            ggml_tensor         * v_idxs,
+            ggml_tensor         * kv_rows,
+            uint32_t              loop_idx,
+            uint32_t              local_window,
+            uint32_t              ring_per_seq,
+            const llm_attn_mask & base_mask,
+            const llama_ubatch  * ubatch,
+            bool                  update_ring_pos) const;
     void set_input_pos_bucket(ggml_tensor * dst, const llama_ubatch * ubatch) const;
 
     // pools of kpool consecutive tokens of a sequence, in the order of their positions, for a pooled indexer (hy_v4_flash)
@@ -354,6 +370,12 @@ private:
     // model layer id -> KV cache layer id
     std::unordered_map<int32_t, int32_t> map_layer_ids;
 
+    // host-side position tracker for Dory 2.0 hybrid local ring rows: [n_seq_max * hybrid_ring_per_seq]
+    mutable uint32_t               hybrid_ring_per_seq = 0;
+    mutable std::vector<llama_pos> hybrid_ring_pos;
+
+    void invalidate_hybrid_ring(llama_seq_id seq_id = -1, llama_pos p0 = -1, llama_pos p1 = -1) const;
+
     size_t total_size() const;
 
     size_t size_k_bytes() const;
@@ -431,6 +453,8 @@ public:
 
     uint32_t get_n_kv() const;
     uint32_t get_n_kv_rows() const;
+    uint32_t get_size() const;
+    uint32_t get_n_seq_max() const;
 
     ggml_type type_k() const;
     ggml_type type_v() const;
@@ -438,6 +462,9 @@ public:
     // get views of the current state of the cache
     ggml_tensor * get_k(ggml_context * ctx, int32_t il) const;
     ggml_tensor * get_v(ggml_context * ctx, int32_t il) const;
+
+    ggml_tensor * get_k_full(ggml_context * ctx, int32_t il) const;
+    ggml_tensor * get_v_full(ggml_context * ctx, int32_t il) const;
 
     ggml_tensor * get_k_scale(int32_t il) const;
     ggml_tensor * get_v_scale(int32_t il) const;
@@ -465,6 +492,16 @@ public:
 
     void set_input_k_shift   (ggml_tensor * dst) const;
     void set_input_attn_mask (const llm_attn_mask & attn_mask, const llama_ubatch * ubatch, bool causal_attn) const;
+    void set_input_dory2_hybrid(
+            ggml_tensor         * k_idxs,
+            ggml_tensor         * v_idxs,
+            ggml_tensor         * kv_rows,
+            uint32_t              loop_idx,
+            uint32_t              local_window,
+            uint32_t              ring_per_seq,
+            const llm_attn_mask & base_mask,
+            const llama_ubatch  * ubatch,
+            bool                  update_ring_pos) const;
     void set_input_pos_bucket(ggml_tensor * dst, const llama_ubatch * ubatch) const;
     void set_input_kpool(ggml_tensor * pool_idxs, ggml_tensor * pool_pos, ggml_tensor * pool_mask, ggml_tensor * tail_idxs,
             const llama_ubatch * ubatch, uint32_t kpool) const;

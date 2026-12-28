@@ -1041,6 +1041,8 @@ struct llama_model {
     uint32_t n_gpu_layers() const;
     virtual uint32_t n_layer_physical() const { return hparams.n_layer_all; }
     virtual int layer_to_physical(int il) const { return il; }
+    virtual bool needs_unified_kv() const { return false; }
+    virtual bool needs_flash_attn() const { return false; }
     llama_split_mode split_mode() const;
     llama_load_mode  load_mode()  const;
     bool no_alloc() const;
